@@ -554,4 +554,58 @@ export function hasNonSilentPcm16(pcmS16Le: Uint8Array, threshold = 16): boolean
   return false;
 }
 
+/**
+ * Sanitizes a user or remote-suggested filename so downloaded/uploaded files
+ * never contain path traversal, directory separators, or control characters.
+ */
+export function sanitizeTransferFilename(rawName: string | undefined, fallback = 'file'): string {
+  const safeFallback = fallback.replace(/[^a-zA-Z0-9._-]/g, '_') || 'file';
+  if (!rawName || typeof rawName !== 'string') return safeFallback;
+
+  let working = rawName;
+  try {
+    working = decodeURIComponent(working);
+  } catch {
+    // keep original if not valid URI component
+  }
+
+  // Strip directory prefixes, Windows drive letters, null/control bytes
+  working = working
+    .replace(/[\x00-\x1f\x7f]/g, '')
+    .replace(/\\/g, '/')
+    .split('/')
+    .pop() || '';
+
+  working = working
+    .replace(/^[a-z]:/i, '')
+    .replace(/\.\.+/g, '.')
+    .replace(/^\.+|\.+$/g, '')
+    .replace(/[<>:"|?*]/g, '_')
+    .trim();
+
+  if (!working || working === '.' || working === '..') {
+    return safeFallback;
+  }
+
+  if (working.length > 140) {
+    const lastDot = working.lastIndexOf('.');
+    if (lastDot > 0 && lastDot < working.length - 1 && working.length - lastDot <= 16) {
+      const ext = working.slice(lastDot);
+      working = working.slice(0, 140 - ext.length) + ext;
+    } else {
+      working = working.slice(0, 140);
+    }
+  }
+
+  return working;
+}
+
+/**
+ * Validates that a VM download GUID or upload request ID is a strict safe identifier.
+ */
+export function isValidVmTransferId(id: string): boolean {
+  return /^[a-zA-Z0-9-]{8,80}$/.test(id);
+}
+
+
 

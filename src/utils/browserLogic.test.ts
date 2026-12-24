@@ -21,6 +21,8 @@ import {
   encodeVmPcmPacket,
   decodeVmPcmPacket,
   hasNonSilentPcm16,
+  sanitizeTransferFilename,
+  isValidVmTransferId,
   DEFAULT_FRICTION_DOMAINS,
 } from './browserLogic';
 import type { Tab } from '../types';
@@ -227,5 +229,21 @@ test('hasNonSilentPcm16 distinguishes zero buffers from real audio samples', () 
   new DataView(active.buffer).setInt16(6, -1200, true);
   assert.equal(hasNonSilentPcm16(active), true);
 });
+
+test('sanitizeTransferFilename strips traversal, paths, and control bytes safely', () => {
+  assert.equal(sanitizeTransferFilename('../../etc/passwd'), 'passwd');
+  assert.equal(sanitizeTransferFilename('C:\\fakepath\\report.pdf'), 'report.pdf');
+  assert.equal(sanitizeTransferFilename('hello\x00world.txt'), 'helloworld.txt');
+  assert.equal(sanitizeTransferFilename('...'), 'file');
+  assert.equal(sanitizeTransferFilename('my%20notes%20(1).json'), 'my notes (1).json');
+  assert.equal(sanitizeTransferFilename('', 'download'), 'download');
+});
+
+test('isValidVmTransferId accepts safe GUIDs and rejects traversal inputs', () => {
+  assert.equal(isValidVmTransferId('828195d6-a112-4bdb-82b3-c1bd924f51e2'), true);
+  assert.equal(isValidVmTransferId('../secret'), false);
+  assert.equal(isValidVmTransferId('ab'), false);
+});
+
 
 
