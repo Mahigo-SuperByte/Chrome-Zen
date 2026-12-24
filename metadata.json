@@ -1,0 +1,6 @@
+{
+  "name": "Chrome Zen",
+  "description": "A mindfulness-focused, anti-doomscroll browser edition designed to reduce digital fatigue and promote calm, intentional browsing.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

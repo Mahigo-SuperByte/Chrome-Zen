@@ -1,0 +1,13 @@
+services:
+  - type: web
+    name: chrome-zen
+    env: docker
+    plan: starter
+    healthCheckPath: /api/health
+    envVars:
+      - key: NODE_ENV
+        value: production
+      - key: PUPPETEER_EXECUTABLE_PATH
+        value: /usr/bin/chromium
+      - key: GEMINI_API_KEY
+        sync: false
