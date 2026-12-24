@@ -1,4 +1,5 @@
 <img width="190" height="190" alt="Google_Chrome_icon_(February_2022)" src="https://github.com/user-attachments/assets/20f5b349-437f-4360-a47a-1645ff3baca1" />
+
 # Chrome Zen
 
 A mindfulness-focused, anti-doomscroll browser edition designed to reduce digital fatigue and promote calm, intentional web browsing.
