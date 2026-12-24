@@ -13,9 +13,14 @@ import {
   isValidMirrorId,
   isValidVmTransferId,
   estimateReadingMinutes,
+  normalizeSearchImageUrl,
+  parseDuckDuckGoHtmlResults,
+  parseOpenverseImageResults,
+  parseWikipediaImagePages,
   sanitizeHref,
   sanitizeTransferFilename,
   sanitizeZipPath,
+  truncateSnippet,
 } from './src/utils/browserLogic.ts';
 import {
   MIME_BY_EXT,
@@ -37,7 +42,7 @@ import {
   shutdownAllVmSessions,
   stageVmUploadFile,
 } from './src/server/puppeteerVm.ts';
-import type { RenderedBlock, RenderedPage, SearchResultItem } from './src/types.ts';
+import type { RenderedBlock, RenderedPage, SearchImageItem, SearchResultItem } from './src/types.ts';
 
 dotenv.config();
 
@@ -249,7 +254,7 @@ async function fetchPublicHtmlWithRedirects(initialUrl: string, maxRedirects = 3
           'User-Agent':
             'Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36 ChromeZenReader/1.0',
           Accept: 'text/html,application/xhtml+xml,text/plain;q=0.9',
-          'Accept-Language': 'en-US,en;q=0.9,ja;q=0.8',
+          'Accept-Language': 'en-US,en;q=0.9',
         },
       });
 
@@ -421,7 +426,7 @@ app.post(
   }
 );
 
-// Chrome Zen's own privacy-first open-web search engine (live public web indexes)
+// Chrome Zen's own privacy-first open-web search engine (live public web + image indexes)
 app.get('/api/search', async (req, res) => {
   const rawQuery = typeof req.query.q === 'string' ? req.query.q.trim() : '';
   if (!rawQuery) {
@@ -430,81 +435,255 @@ app.get('/api/search', async (req, res) => {
   }
   const query = rawQuery.slice(0, 200);
   const byUrl = new Map<string, SearchResultItem>();
+  const priorityImagesByUrl = new Map<string, SearchImageItem>();
+  const generalImagesByUrl = new Map<string, SearchImageItem>();
   let summary = '';
 
-  const wikiTask = (async () => {
+  const addResult = (item: Omit<SearchResultItem, 'id'>, idPrefix: string) => {
+    const existing = byUrl.get(item.url);
+    if (existing) {
+      if (!existing.imageUrl && item.imageUrl) {
+        existing.imageUrl = item.imageUrl;
+      }
+      return;
+    }
+    if (byUrl.size >= 16) return;
+    byUrl.set(item.url, {
+      ...item,
+      id: `${idPrefix}-${byUrl.size + 1}`,
+    });
+  };
+
+  const priorityImageTitles = new Set<string>();
+  const addImageTo = (
+    target: Map<string, SearchImageItem>,
+    img: Omit<SearchImageItem, 'id'>,
+    customId?: string
+  ) => {
+    if (target.size >= 16) return;
+    if (
+      priorityImagesByUrl.has(img.imageUrl) ||
+      generalImagesByUrl.has(img.imageUrl) ||
+      priorityImagesByUrl.has(img.thumbnailUrl) ||
+      generalImagesByUrl.has(img.thumbnailUrl)
+    ) {
+      return;
+    }
+    const normTitle = img.title.trim().toLowerCase();
+    if (target === priorityImagesByUrl && normTitle && priorityImageTitles.has(normTitle)) {
+      return;
+    }
+    if (target === priorityImagesByUrl && normTitle) {
+      priorityImageTitles.add(normTitle);
+    }
+    target.set(img.imageUrl, {
+      ...img,
+      id: customId || `img-${priorityImagesByUrl.size + generalImagesByUrl.size + 1}`,
+    });
+  };
+
+  // Primary Web: DuckDuckGo HTML index (best-effort when HTTP 200 non-challenge)
+  const ddgHtmlTask = (async () => {
     const controller = new AbortController();
-    const timer = setTimeout(() => controller.abort(), 6500);
+    const timer = setTimeout(() => controller.abort(), 5500);
     try {
-      const endpoint = `https://en.wikipedia.org/w/api.php?action=query&list=search&srsearch=${encodeURIComponent(query)}&format=json&srlimit=12&utf8=1`;
+      const endpoint = `https://html.duckduckgo.com/html/?q=${encodeURIComponent(query)}`;
       const resp = await fetch(endpoint, {
         signal: controller.signal,
-        headers: { 'User-Agent': 'ChromeZenBrowser/1.0 (+calm-search)' },
+        headers: {
+          'User-Agent':
+            'Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36',
+          Accept: 'text/html,application/xhtml+xml;q=0.9',
+          'Accept-Language': 'en-US,en;q=0.9',
+        },
       });
-      if (!resp.ok) return;
-      const json = (await resp.json()) as {
-        query?: {
-          search?: Array<{ title: string; snippet: string }>;
-        };
-      };
-      for (const hit of json.query?.search ?? []) {
-        const pageUrl = `https://en.wikipedia.org/wiki/${encodeURIComponent(hit.title.replace(/ /g, '_'))}`;
-        const safe = sanitizeHref(pageUrl);
-        if (!safe || byUrl.has(safe)) continue;
-        byUrl.set(safe, {
-          id: `wiki-${byUrl.size + 1}`,
-          title: hit.title,
-          url: safe,
-          domain: 'en.wikipedia.org',
-          snippet: stripTags(hit.snippet || ''),
-          source: 'web',
-        });
+      if (resp.status !== 200) return;
+      const html = await resp.text();
+      for (const hit of parseDuckDuckGoHtmlResults(html, 12)) {
+        addResult(
+          {
+            title: hit.title,
+            url: hit.url,
+            domain: hit.domain,
+            snippet: truncateSnippet(hit.snippet || hit.url, 220),
+            source: 'web',
+          },
+          'web'
+        );
       }
     } catch {
-      // network error handled below if no sources responded
+      // handled alongside parallel indexes
     } finally {
       clearTimeout(timer);
     }
   })();
 
-  const ddgTask = (async () => {
+  // Primary Images: Openverse public open-licensed image index
+  const openverseTask = (async () => {
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), 6000);
+    try {
+      const endpoint = `https://api.openverse.org/v1/images/?q=${encodeURIComponent(query)}&page_size=14&mature=false`;
+      const resp = await fetch(endpoint, {
+        signal: controller.signal,
+        headers: {
+          'User-Agent': 'ChromeZenBrowser/1.0 (https://chromezen.local; hello@chromezen.local)',
+          Accept: 'application/json',
+        },
+      });
+      if (!resp.ok) return;
+      const json = await resp.json();
+      for (const img of parseOpenverseImageResults(json, 12)) {
+        const bucket = img.sourceName.toLowerCase().includes('wikimedia')
+          ? priorityImagesByUrl
+          : generalImagesByUrl;
+        addImageTo(
+          bucket,
+          {
+            title: img.title,
+            thumbnailUrl: img.thumbnailUrl,
+            imageUrl: img.imageUrl,
+            sourceUrl: img.sourceUrl,
+            sourceName: img.sourceName,
+            width: img.width,
+            height: img.height,
+          },
+          img.id
+        );
+      }
+    } catch {
+      // handled alongside Wikipedia thumbnails and Archive.org images
+    } finally {
+      clearTimeout(timer);
+    }
+  })();
+
+  // Secondary Web + Thumbnails: Wikipedia pageimages + extracts generator, with opensearch fallback
+  const wikiTask = (async () => {
     const controller = new AbortController();
     const timer = setTimeout(() => controller.abort(), 6500);
+    try {
+      const genUrl = `https://en.wikipedia.org/w/api.php?action=query&generator=search&gsrsearch=${encodeURIComponent(query)}&gsrlimit=8&prop=pageimages|extracts|info&piprop=thumbnail&pithumbsize=480&exintro=1&explaintext=1&exsentences=2&inprop=url&format=json&utf8=1`;
+      const resp = await fetch(genUrl, {
+        signal: controller.signal,
+        headers: { 'User-Agent': 'ChromeZenBrowser/1.0 (https://chromezen.local; hello@chromezen.local) node-fetch' },
+      });
+      if (resp.ok) {
+        const json = await resp.json();
+        const pages = parseWikipediaImagePages(json, 8);
+        for (const page of pages) {
+          addResult(
+            {
+              title: page.title,
+              url: page.url,
+              domain: 'en.wikipedia.org',
+              snippet: truncateSnippet(page.snippet || `Wikipedia entry for ${page.title}.`, 220),
+              source: 'web',
+              imageUrl: page.imageUrl,
+            },
+            'wiki'
+          );
+          if (page.imageUrl) {
+            addImageTo(priorityImagesByUrl, {
+              title: page.title,
+              thumbnailUrl: page.imageUrl,
+              imageUrl: page.imageUrl,
+              sourceUrl: page.url,
+              sourceName: 'Wikipedia',
+              width: page.imageWidth,
+              height: page.imageHeight,
+            });
+          }
+        }
+        if (pages.length > 0) return;
+      }
+
+      // Lightweight fallback via opensearch if generator=search returned empty
+      const osUrl = `https://en.wikipedia.org/w/api.php?action=opensearch&search=${encodeURIComponent(query)}&limit=8&namespace=0&format=json`;
+      const osResp = await fetch(osUrl, {
+        signal: controller.signal,
+        headers: { 'User-Agent': 'ChromeZenBrowser/1.0 (https://chromezen.local; hello@chromezen.local) node-fetch' },
+      });
+      if (!osResp.ok) return;
+      const osJson = (await osResp.json()) as [string?, string[]?, string[]?, string[]?];
+      const titles = Array.isArray(osJson?.[1]) ? osJson[1] : [];
+      const descs = Array.isArray(osJson?.[2]) ? osJson[2] : [];
+      const urls = Array.isArray(osJson?.[3]) ? osJson[3] : [];
+      for (let i = 0; i < titles.length; i++) {
+        const safe = sanitizeHref(urls[i]);
+        if (!safe || !titles[i]) continue;
+        addResult(
+          {
+            title: titles[i],
+            url: safe,
+            domain: 'en.wikipedia.org',
+            snippet: truncateSnippet(descs[i] || `Wikipedia article for ${titles[i]}`, 220),
+            source: 'web',
+          },
+          'wiki-os'
+        );
+      }
+    } catch {
+      // handled cleanly by remaining sources / calm fallback
+    } finally {
+      clearTimeout(timer);
+    }
+  })();
+
+  // Instant overview + related encyclopedia hits + topic image
+  const ddgInstantTask = (async () => {
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), 5500);
     try {
       const endpoint = `https://api.duckduckgo.com/?q=${encodeURIComponent(query)}&format=json&no_redirect=1&no_html=1&skip_disambig=1`;
       const resp = await fetch(endpoint, {
         signal: controller.signal,
-        headers: { 'User-Agent': 'ChromeZenBrowser/1.0 (+calm-search)' },
+        headers: { 'User-Agent': 'ChromeZenBrowser/1.0 (https://chromezen.local; hello@chromezen.local)' },
       });
       if (!resp.ok) return;
       const json = (await resp.json()) as {
         AbstractText?: string;
         AbstractURL?: string;
         Heading?: string;
+        Image?: string;
         RelatedTopics?: Array<{
           Text?: string;
           FirstURL?: string;
-          Topics?: Array<{ Text?: string; FirstURL?: string }>;
+          Icon?: { URL?: string };
+          Topics?: Array<{ Text?: string; FirstURL?: string; Icon?: { URL?: string } }>;
         }>;
       };
+      const mainImg = normalizeSearchImageUrl(json.Image, 'https://duckduckgo.com') ?? undefined;
       if (json.AbstractText?.trim()) {
         summary = json.AbstractText.trim();
         const safeAbstract = sanitizeHref(json.AbstractURL);
-        if (safeAbstract && !byUrl.has(safeAbstract)) {
+        if (safeAbstract) {
           let domain = 'web';
           try {
             domain = new URL(safeAbstract).hostname.replace(/^www\./, '');
           } catch {
             // ignore
           }
-          byUrl.set(safeAbstract, {
-            id: `ddg-main-${byUrl.size + 1}`,
-            title: json.Heading?.trim() || query,
-            url: safeAbstract,
-            domain,
-            snippet: summary.slice(0, 220),
-            source: 'web',
-          });
+          addResult(
+            {
+              title: json.Heading?.trim() || query,
+              url: safeAbstract,
+              domain,
+              snippet: truncateSnippet(summary, 220),
+              source: 'web',
+              imageUrl: mainImg,
+            },
+            'ddg-main'
+          );
+          if (mainImg) {
+            addImageTo(priorityImagesByUrl, {
+              title: json.Heading?.trim() || query,
+              thumbnailUrl: mainImg,
+              imageUrl: mainImg,
+              sourceUrl: safeAbstract,
+              sourceName: domain,
+            });
+          }
         }
       }
       for (const topic of json.RelatedTopics ?? []) {
@@ -513,22 +692,35 @@ app.get('/api/search', async (req, res) => {
           if (byUrl.size >= 16) break;
           if (!item.FirstURL || !item.Text) continue;
           const safe = sanitizeHref(item.FirstURL);
-          if (!safe || byUrl.has(safe)) continue;
+          if (!safe) continue;
           let domain = 'duckduckgo.com';
           try {
             domain = new URL(safe).hostname.replace(/^www\./, '');
           } catch {
             // ignore
           }
+          const iconImg = normalizeSearchImageUrl(item.Icon?.URL, 'https://duckduckgo.com') ?? undefined;
           const titlePart = item.Text.split(' - ')[0]?.slice(0, 90) || domain;
-          byUrl.set(safe, {
-            id: `ddg-${byUrl.size + 1}`,
-            title: titlePart,
-            url: safe,
-            domain,
-            snippet: item.Text.slice(0, 220),
-            source: 'web',
-          });
+          addResult(
+            {
+              title: titlePart,
+              url: safe,
+              domain,
+              snippet: truncateSnippet(item.Text, 220),
+              source: 'web',
+              imageUrl: iconImg,
+            },
+            'ddg'
+          );
+          if (iconImg) {
+            addImageTo(priorityImagesByUrl, {
+              title: titlePart,
+              thumbnailUrl: iconImg,
+              imageUrl: iconImg,
+              sourceUrl: safe,
+              sourceName: domain,
+            });
+          }
         }
       }
     } catch {
@@ -538,13 +730,136 @@ app.get('/api/search', async (req, res) => {
     }
   })();
 
-  await Promise.all([wikiTask, ddgTask]);
+  await Promise.allSettled([ddgHtmlTask, openverseTask, wikiTask, ddgInstantTask]);
+
+  // Tertiary fallback: Archive.org public search index (with cover thumbnails)
+  if (byUrl.size === 0 || priorityImagesByUrl.size + generalImagesByUrl.size === 0) {
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), 5500);
+    try {
+      const endpoint = `https://archive.org/advancedsearch.php?q=${encodeURIComponent(query)}&output=json&rows=8&fl[]=identifier,title,description`;
+      const resp = await fetch(endpoint, {
+        signal: controller.signal,
+        headers: { 'User-Agent': 'ChromeZenBrowser/1.0 (https://chromezen.local; hello@chromezen.local)' },
+      });
+      if (resp.ok) {
+        const json = (await resp.json()) as {
+          response?: {
+            docs?: Array<{ identifier?: string; title?: string; description?: string | string[] }>;
+          };
+        };
+        for (const doc of json.response?.docs ?? []) {
+          if (!doc.identifier) continue;
+          const safe = sanitizeHref(`https://archive.org/details/${encodeURIComponent(doc.identifier)}`);
+          if (!safe) continue;
+          const thumbUrl = normalizeSearchImageUrl(
+            `https://archive.org/services/img/${encodeURIComponent(doc.identifier)}`
+          );
+          const title = String(doc.title || doc.identifier).slice(0, 120);
+          const rawDesc = Array.isArray(doc.description) ? doc.description[0] : doc.description;
+          if (byUrl.size < 16) {
+            addResult(
+              {
+                title,
+                url: safe,
+                domain: 'archive.org',
+                snippet: truncateSnippet(stripTags(String(rawDesc || 'Internet Archive public web record.')), 220),
+                source: 'web',
+                imageUrl: thumbUrl ?? undefined,
+              },
+              'archive'
+            );
+          }
+          if (thumbUrl && priorityImagesByUrl.size + generalImagesByUrl.size < 16) {
+            addImageTo(generalImagesByUrl, {
+              title,
+              thumbnailUrl: thumbUrl,
+              imageUrl: thumbUrl,
+              sourceUrl: safe,
+              sourceName: 'archive.org',
+            });
+          }
+        }
+      }
+    } catch {
+      // ignore
+    } finally {
+      clearTimeout(timer);
+    }
+  }
+
+  // Final calm grounded summary fallback if public web indexes returned 0 items and Gemini is configured
+  if (byUrl.size === 0 && ai) {
+    try {
+      const interaction = await ai.interactions.create({
+        model: 'gemini-helium',
+        input: `Give a calm, balanced 2-sentence neutral overview of: "${query}". No hype or emojis.`,
+        tools: [{ type: 'google_search' }],
+        store: false,
+      });
+      const text = (interaction.output_text ?? '').trim();
+      if (text) {
+        summary = text;
+        addResult(
+          {
+            title: `Search DuckDuckGo for "${query}"`,
+            url: `https://duckduckgo.com/?q=${encodeURIComponent(query)}`,
+            domain: 'duckduckgo.com',
+            snippet: text.slice(0, 220),
+            source: 'web',
+          },
+          'search-link'
+        );
+      }
+    } catch {
+      // ignore
+    }
+  }
 
   const results = Array.from(byUrl.values()).slice(0, 16);
-  if (results.length === 0) {
-    res.status(503).json({
-      error: 'Could not reach public search indexes right now.',
-      code: 'SEARCH_UNAVAILABLE',
+  const images = [
+    ...Array.from(priorityImagesByUrl.values()),
+    ...Array.from(generalImagesByUrl.values()),
+  ].slice(0, 16);
+
+  // Never emit HTTP 503 when upstream web indexes are temporarily rate-limited or empty:
+  // return HTTP 200 with direct open-web search links and any cached/local matches.
+  if (results.length === 0 && images.length === 0) {
+    const encoded = encodeURIComponent(query);
+    const fallbackResults: SearchResultItem[] = [
+      {
+        id: 'fallback-ddg',
+        title: `Open "${query}" on DuckDuckGo`,
+        url: `https://duckduckgo.com/?q=${encoded}`,
+        domain: 'duckduckgo.com',
+        snippet: 'Upstream web search APIs are currently busy. Open directly in DuckDuckGo via Live VM or Reader.',
+        source: 'web',
+      },
+      {
+        id: 'fallback-wiki',
+        title: `Search "${query}" on Wikipedia`,
+        url: `https://en.wikipedia.org/w/index.php?search=${encoded}`,
+        domain: 'en.wikipedia.org',
+        snippet: 'Browse encyclopedia articles and open-licensed images for this query.',
+        source: 'web',
+      },
+      {
+        id: 'fallback-openverse',
+        title: `Browse "${query}" images on Openverse`,
+        url: `https://openverse.org/search/image?q=${encoded}`,
+        domain: 'openverse.org',
+        snippet: 'Explore openly licensed photography and illustrations for this topic.',
+        source: 'web',
+      },
+    ];
+    res.json({
+      query,
+      summary,
+      results: fallbackResults,
+      images: [],
+      source: 'local-fallback',
+      notice:
+        'Public web indexes were momentarily slow to respond. Direct open-web search links and local matches are shown below.',
     });
     return;
   }
@@ -553,6 +868,7 @@ app.get('/api/search', async (req, res) => {
     query,
     summary,
     results,
+    images,
     source: 'web',
   });
 });
@@ -614,7 +930,7 @@ async function tryRenderWikipediaArticle(rawUrl: string): Promise<RenderedPage |
   try {
     const resp = await fetch(apiUrl, {
       signal: controller.signal,
-      headers: { 'User-Agent': 'ChromeZenBrowser/1.0 (https://chromezen.local)' },
+      headers: { 'User-Agent': 'ChromeZenBrowser/1.0 (https://chromezen.local; hello@chromezen.local) node-fetch' },
     });
     if (!resp.ok) return null;
     const json = (await resp.json()) as {

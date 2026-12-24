@@ -24,6 +24,12 @@ import {
   sanitizeTransferFilename,
   isValidVmTransferId,
   parseJsonBody,
+  unwrapDuckDuckGoUrl,
+  parseDuckDuckGoHtmlResults,
+  normalizeSearchImageUrl,
+  parseOpenverseImageResults,
+  parseWikipediaImagePages,
+  truncateSnippet,
   DEFAULT_FRICTION_DOMAINS,
 } from './browserLogic';
 import type { Tab } from '../types';
@@ -260,5 +266,125 @@ test('parseJsonBody gracefully handles HTML DOCTYPE fallback pages and JSON erro
   const okJson = parseJsonBody<{ sessionId: string }>('{"sessionId":"abc"}', 201);
   assert.equal(okJson.ok, true);
   assert.equal(okJson.data?.sessionId, 'abc');
+});
+
+test('unwrapDuckDuckGoUrl decodes uddg targets, blocks ads, and enforces safe schemes', () => {
+  assert.equal(
+    unwrapDuckDuckGoUrl('//duckduckgo.com/l/?uddg=https%3A%2F%2Fexample.com%2Fhello&amp;rut=123'),
+    'https://example.com/hello'
+  );
+  assert.equal(unwrapDuckDuckGoUrl('https://duckduckgo.com/y.js?ad_domain=spam.test'), null);
+  assert.equal(unwrapDuckDuckGoUrl('//duckduckgo.com/l/?uddg=javascript%3Aalert(1)'), null);
+});
+
+test('parseDuckDuckGoHtmlResults extracts clean web results and snippets', () => {
+  const sampleHtml = `
+    <div class="result">
+      <a class="result__a" href="//duckduckgo.com/l/?uddg=https%3A%2F%2Fen.wikipedia.org%2Fwiki%2FHello">Hello - Wikipedia</a>
+      <a class="result__snippet">Hello is an English &quot;greeting&quot; attested since 1826.</a>
+    </div>
+    <div class="result">
+      <a class="result__a" href="https://duckduckgo.com/y.js?ad_domain=ad.test">Sponsored Ad</a>
+      <a class="result__snippet">Should be skipped</a>
+    </div>
+  `;
+  const parsed = parseDuckDuckGoHtmlResults(sampleHtml);
+  assert.equal(parsed.length, 1);
+  assert.equal(parsed[0].title, 'Hello - Wikipedia');
+  assert.equal(parsed[0].url, 'https://en.wikipedia.org/wiki/Hello');
+  assert.equal(parsed[0].domain, 'en.wikipedia.org');
+  assert.equal(parsed[0].snippet, 'Hello is an English "greeting" attested since 1826.');
+});
+
+test('normalizeSearchImageUrl resolves relative image URLs and rejects unsafe schemes', () => {
+  assert.equal(
+    normalizeSearchImageUrl('/i/abcdef.png', 'https://duckduckgo.com'),
+    'https://duckduckgo.com/i/abcdef.png'
+  );
+  assert.equal(normalizeSearchImageUrl('//upload.wikimedia.org/test.jpg'), 'https://upload.wikimedia.org/test.jpg');
+  assert.equal(normalizeSearchImageUrl('javascript:alert(1)'), null);
+  assert.equal(normalizeSearchImageUrl('data:image/png;base64,AAA'), null);
+  assert.equal(normalizeSearchImageUrl('https://example.com/favicon.ico'), null);
+});
+
+test('parseOpenverseImageResults filters duplicates and unsafe links', () => {
+  const sample = {
+    results: [
+      {
+        id: '123',
+        title: 'Hello sign',
+        thumbnail: 'https://api.openverse.org/v1/images/123/thumb/',
+        url: 'https://live.staticflickr.com/123/hello.jpg',
+        foreign_landing_url: 'https://www.flickr.com/photos/user/123',
+        source: 'flickr',
+        width: 1024,
+        height: 768,
+      },
+      {
+        id: 'dup',
+        title: 'Duplicate image URL',
+        thumbnail: 'https://api.openverse.org/v1/images/123/thumb/',
+        url: 'https://live.staticflickr.com/123/hello.jpg',
+      },
+      {
+        id: 'bad',
+        title: 'Unsafe',
+        thumbnail: 'javascript:alert(1)',
+        url: 'javascript:alert(1)',
+      },
+    ],
+  };
+
+  const imgs = parseOpenverseImageResults(sample, 8);
+  assert.equal(imgs.length, 1);
+  assert.equal(imgs[0].title, 'Hello sign');
+  assert.equal(imgs[0].thumbnailUrl, 'https://api.openverse.org/v1/images/123/thumb/');
+  assert.equal(imgs[0].sourceName, 'flickr');
+  assert.equal(imgs[0].width, 1024);
+});
+
+test('parseWikipediaImagePages sorts by search index and extracts thumbnails', () => {
+  const sample = {
+    query: {
+      pages: {
+        '20': {
+          index: 2,
+          title: 'Second Result',
+          fullurl: 'https://en.wikipedia.org/wiki/Second_Result',
+          extract: 'Second extract text.',
+        },
+        '10': {
+          index: 1,
+          title: 'Hello',
+          fullurl: 'https://en.wikipedia.org/wiki/Hello',
+          extract: 'Hello is a salutation.',
+          thumbnail: { source: 'https://upload.wikimedia.org/hello.jpg', width: 480, height: 320 },
+        },
+      },
+    },
+  };
+
+  const pages = parseWikipediaImagePages(sample);
+  assert.equal(pages.length, 2);
+  assert.equal(pages[0].title, 'Hello');
+  assert.equal(pages[0].imageUrl, 'https://upload.wikimedia.org/hello.jpg');
+  assert.equal(pages[1].title, 'Second Result');
+  assert.equal(pages[1].imageUrl, undefined);
+});
+
+test('truncateSnippet and parseOpenverseImageResults keep captions clean and word-aligned', () => {
+  assert.equal(
+    truncateSnippet('Aloha is a Hawaiian greeting with deep cultural significance for native Hawaiians worldwide.', 45),
+    'Aloha is a Hawaiian greeting with deep…'
+  );
+  const filtered = parseOpenverseImageResults({
+    results: [
+      { id: '1', title: 'Calm sunrise landscape', thumbnail: 'https://example.org/a.jpg', url: 'https://example.org/a.jpg' },
+      { id: '2', title: 'Flagged item', mature: true, thumbnail: 'https://example.org/b.jpg', url: 'https://example.org/b.jpg' },
+      { id: '3', title: 'Explicit nsfw photo', thumbnail: 'https://example.org/c.jpg', url: 'https://example.org/c.jpg' },
+    ],
+  });
+  assert.equal(filtered.length, 1);
+  assert.equal(filtered[0].title, 'Calm sunrise landscape');
 });
 

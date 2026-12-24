@@ -677,3 +677,270 @@ export async function readJsonResponse<T = Record<string, unknown>>(
   return parseJsonBody<T>(rawText, res.status, fallbackError);
 }
 
+/**
+ * Extracts and validates the true destination URL from a DuckDuckGo HTML/Lite redirect link.
+ */
+export function unwrapDuckDuckGoUrl(rawHref: string): string | null {
+  if (!rawHref || typeof rawHref !== 'string') return null;
+  const decoded = decodeHtmlEntities(rawHref.trim());
+  if (!decoded) return null;
+
+  const normalized = decoded.startsWith('//') ? `https:${decoded}` : decoded;
+  try {
+    const parsed = new URL(normalized, 'https://duckduckgo.com');
+    if (parsed.hostname.endsWith('duckduckgo.com')) {
+      if (parsed.pathname === '/y.js' || parsed.searchParams.has('ad_domain')) {
+        return null; // skip sponsored ad redirects
+      }
+      const target = parsed.searchParams.get('uddg');
+      if (target) {
+        return sanitizeHref(target);
+      }
+    }
+    return sanitizeHref(parsed.toString());
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * Parses DuckDuckGo HTML search result blocks into safe, structured search result entries.
+ */
+export function parseDuckDuckGoHtmlResults(html: string, limit = 16): Array<{
+  title: string;
+  url: string;
+  domain: string;
+  snippet: string;
+}> {
+  if (!html || typeof html !== 'string') return [];
+
+  const cleanText = (frag: string) =>
+    decodeHtmlEntities(frag.replace(/<[^>]+>/g, ' '))
+      .replace(/\s+/g, ' ')
+      .trim();
+
+  const items: Array<{ title: string; url: string; domain: string; snippet: string }> = [];
+  const seen = new Set<string>();
+
+  const linkRegex = /<a\b[^>]*class=["'][^"']*\bresult__a\b[^"']*["'][^>]*href=["']([^"']+)["'][^>]*>([\s\S]*?)<\/a>/gi;
+  const matches = Array.from(html.matchAll(linkRegex));
+
+  for (let i = 0; i < matches.length && items.length < limit; i++) {
+    const m = matches[i];
+    const startIdx = (m.index ?? 0) + m[0].length;
+    const endIdx = i + 1 < matches.length ? (matches[i + 1].index ?? html.length) : Math.min(html.length, startIdx + 3000);
+    const tail = html.slice(startIdx, endIdx);
+
+    const safeUrl = unwrapDuckDuckGoUrl(m[1]);
+    if (!safeUrl || seen.has(safeUrl)) continue;
+
+    const title = cleanText(m[2]);
+    if (!title) continue;
+
+    const snipMatch = tail.match(/class=["'][^"']*\bresult__snippet\b[^"']*["'][^>]*>([\s\S]*?)<\/(?:a|div|span)>/i);
+    const snippet = snipMatch ? cleanText(snipMatch[1]).slice(0, 260) : '';
+
+    let domain = 'web';
+    try {
+      domain = new URL(safeUrl).hostname.replace(/^www\./, '');
+    } catch {
+      // ignore
+    }
+
+    seen.add(safeUrl);
+    items.push({ title, url: safeUrl, domain, snippet });
+  }
+
+  return items;
+}
+
+/**
+ * Normalizes and validates an external search thumbnail/image URL against http/https allowlists.
+ */
+export function normalizeSearchImageUrl(rawUrl: string | undefined | null, baseUrl?: string): string | null {
+  if (!rawUrl || typeof rawUrl !== 'string') return null;
+  const trimmed = decodeHtmlEntities(rawUrl.trim());
+  if (!trimmed || trimmed.startsWith('data:') || trimmed.startsWith('blob:')) return null;
+
+  let candidate = trimmed;
+  if (candidate.startsWith('//')) {
+    candidate = `https:${candidate}`;
+  } else if (baseUrl && !/^https?:\/\//i.test(candidate)) {
+    try {
+      candidate = new URL(candidate, baseUrl).toString();
+    } catch {
+      return null;
+    }
+  }
+
+  const safe = sanitizeHref(candidate);
+  if (!safe) return null;
+
+  try {
+    const parsed = new URL(safe);
+    const lowerPath = parsed.pathname.toLowerCase();
+    if (lowerPath.endsWith('.ico') || lowerPath.includes('spacer.') || lowerPath.includes('pixel.')) {
+      return null;
+    }
+    return safe;
+  } catch {
+    return null;
+  }
+}
+
+export interface ParsedSearchImage {
+  id: string;
+  title: string;
+  thumbnailUrl: string;
+  imageUrl: string;
+  sourceUrl: string;
+  sourceName: string;
+  width?: number;
+  height?: number;
+}
+
+const UNSAFE_CAPTION_PATTERN = /\b(nsfw|porn|xxx|nude|naked|boobs?|titty|titties|fuck(?:ing|face)?|shit|cunt|bitch|whore|slut|dick|cock|pussy)\b/i;
+
+/**
+ * Truncates plain text cleanly at a word boundary without cutting mid-word.
+ */
+export function truncateSnippet(text: string, maxLength = 220): string {
+  const normalized = (text || '').replace(/\s+/g, ' ').trim();
+  if (normalized.length <= maxLength) return normalized;
+  const slice = normalized.slice(0, maxLength - 1);
+  const lastSpace = slice.lastIndexOf(' ');
+  const trimmed = lastSpace > Math.floor(maxLength * 0.6) ? slice.slice(0, lastSpace) : slice;
+  return `${trimmed.replace(/[.,;:!?-]+$/, '')}…`;
+}
+
+/**
+ * Parses Openverse image search JSON responses into validated, deduplicated image entries.
+ */
+export function parseOpenverseImageResults(payload: unknown, limit = 12): ParsedSearchImage[] {
+  if (!payload || typeof payload !== 'object') return [];
+  const rawResults = (payload as { results?: unknown }).results;
+  if (!Array.isArray(rawResults)) return [];
+
+  const images: ParsedSearchImage[] = [];
+  const seen = new Set<string>();
+
+  for (const entry of rawResults) {
+    if (images.length >= limit) break;
+    if (!entry || typeof entry !== 'object') continue;
+    const item = entry as {
+      id?: unknown;
+      title?: unknown;
+      url?: unknown;
+      thumbnail?: unknown;
+      foreign_landing_url?: unknown;
+      source?: unknown;
+      width?: unknown;
+      height?: unknown;
+      mature?: unknown;
+    };
+
+    if (item.mature === true) continue;
+
+    const thumbnailUrl =
+      normalizeSearchImageUrl(typeof item.thumbnail === 'string' ? item.thumbnail : '') ||
+      normalizeSearchImageUrl(typeof item.url === 'string' ? item.url : '');
+    const imageUrl =
+      normalizeSearchImageUrl(typeof item.url === 'string' ? item.url : '') || thumbnailUrl;
+
+    if (!thumbnailUrl || !imageUrl || seen.has(imageUrl) || seen.has(thumbnailUrl)) continue;
+
+    const sourceUrl =
+      sanitizeHref(typeof item.foreign_landing_url === 'string' ? item.foreign_landing_url : '') ||
+      imageUrl;
+
+    let sourceName = typeof item.source === 'string' && item.source.trim() ? item.source.trim() : '';
+    if (!sourceName) {
+      try {
+        sourceName = new URL(sourceUrl).hostname.replace(/^www\./, '');
+      } catch {
+        sourceName = 'Openverse';
+      }
+    }
+
+    const rawTitle = typeof item.title === 'string' ? item.title.replace(/\s+/g, ' ').trim() : '';
+    if (UNSAFE_CAPTION_PATTERN.test(rawTitle)) continue;
+
+    const title = rawTitle ? rawTitle.slice(0, 120) : `${sourceName} image`;
+    const width = typeof item.width === 'number' && item.width > 0 ? Math.round(item.width) : undefined;
+    const height = typeof item.height === 'number' && item.height > 0 ? Math.round(item.height) : undefined;
+    const safeId =
+      typeof item.id === 'string' && item.id.trim()
+        ? `ov-${item.id.trim().slice(0, 32)}`
+        : `ov-${images.length + 1}`;
+
+    seen.add(imageUrl);
+    seen.add(thumbnailUrl);
+    images.push({
+      id: safeId,
+      title,
+      thumbnailUrl,
+      imageUrl,
+      sourceUrl,
+      sourceName,
+      width,
+      height,
+    });
+  }
+
+  return images;
+}
+
+export interface ParsedWikipediaPageHit {
+  title: string;
+  url: string;
+  snippet: string;
+  imageUrl?: string;
+  imageWidth?: number;
+  imageHeight?: number;
+}
+
+/**
+ * Extracts ranked Wikipedia pages along with optional pageimages thumbnails.
+ */
+export function parseWikipediaImagePages(payload: unknown, limit = 10): ParsedWikipediaPageHit[] {
+  if (!payload || typeof payload !== 'object') return [];
+  const pagesObj = (payload as { query?: { pages?: Record<string, unknown> } }).query?.pages;
+  if (!pagesObj || typeof pagesObj !== 'object') return [];
+
+  const sorted = Object.values(pagesObj)
+    .filter((p): p is Record<string, unknown> => Boolean(p && typeof p === 'object'))
+    .sort((a, b) => {
+      const idxA = typeof a.index === 'number' ? a.index : 999;
+      const idxB = typeof b.index === 'number' ? b.index : 999;
+      return idxA - idxB;
+    });
+
+  const hits: ParsedWikipediaPageHit[] = [];
+  for (const page of sorted) {
+    if (hits.length >= limit) break;
+    const title = typeof page.title === 'string' ? page.title.trim() : '';
+    if (!title) continue;
+
+    const rawUrl =
+      typeof page.fullurl === 'string'
+        ? page.fullurl
+        : `https://en.wikipedia.org/wiki/${encodeURIComponent(title.replace(/ /g, '_'))}`;
+    const safeUrl = sanitizeHref(rawUrl);
+    if (!safeUrl) continue;
+
+    const rawExtract = typeof page.extract === 'string' ? page.extract.replace(/\s+/g, ' ').trim() : '';
+    const thumb = page.thumbnail as { source?: unknown; width?: unknown; height?: unknown } | undefined;
+    const imageUrl = normalizeSearchImageUrl(typeof thumb?.source === 'string' ? thumb.source : '');
+
+    hits.push({
+      title,
+      url: safeUrl,
+      snippet: rawExtract.slice(0, 240),
+      imageUrl: imageUrl ?? undefined,
+      imageWidth: typeof thumb?.width === 'number' ? thumb.width : undefined,
+      imageHeight: typeof thumb?.height === 'number' ? thumb.height : undefined,
+    });
+  }
+
+  return hits;
+}

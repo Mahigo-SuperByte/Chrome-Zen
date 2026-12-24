@@ -1284,6 +1284,7 @@ export async function createVmSession(
     '--ignore-gpu-blocklist',
     '--autoplay-policy=no-user-gesture-required',
     '--disable-blink-features=AutomationControlled',
+    '--lang=en-US,en',
     `--window-size=${safeWidth},${safeHeight}`,
   ];
 
@@ -1476,6 +1477,17 @@ export async function createVmSession(
   void armFileChooserLoop(session);
 
   await page.setUserAgent(VM_USER_AGENT);
+  await page.setExtraHTTPHeaders({
+    'Accept-Language': 'en-US,en;q=0.9',
+  });
+  await page.evaluateOnNewDocument(() => {
+    try {
+      Object.defineProperty(navigator, 'language', { get: () => 'en-US' });
+      Object.defineProperty(navigator, 'languages', { get: () => ['en-US', 'en'] });
+    } catch {
+      // ignore
+    }
+  });
   await page.setViewport({ width: safeWidth, height: safeHeight, deviceScaleFactor: 1 });
 
   // Block requests pointing at private/internal/metadata networks or unsafe schemes

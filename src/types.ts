@@ -55,12 +55,25 @@ export interface SearchResultItem {
   snippet: string;
   source: 'web' | 'local';
   content?: string;
+  imageUrl?: string;
+}
+
+export interface SearchImageItem {
+  id: string;
+  title: string;
+  thumbnailUrl: string;
+  imageUrl: string;
+  sourceUrl: string;
+  sourceName: string;
+  width?: number;
+  height?: number;
 }
 
 export interface SearchResponsePayload {
   query: string;
   summary: string;
   results: SearchResultItem[];
+  images?: SearchImageItem[];
   source: 'web' | 'local-fallback';
   notice?: string;
 }
