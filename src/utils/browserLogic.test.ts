@@ -23,6 +23,7 @@ import {
   hasNonSilentPcm16,
   sanitizeTransferFilename,
   isValidVmTransferId,
+  parseJsonBody,
   DEFAULT_FRICTION_DOMAINS,
 } from './browserLogic';
 import type { Tab } from '../types';
@@ -245,5 +246,19 @@ test('isValidVmTransferId accepts safe GUIDs and rejects traversal inputs', () =
   assert.equal(isValidVmTransferId('ab'), false);
 });
 
+test('parseJsonBody gracefully handles HTML DOCTYPE fallback pages and JSON errors', () => {
+  const htmlErr = parseJsonBody('<!DOCTYPE html><html><body>502 Bad Gateway</body></html>', 502, 'VM failed');
+  assert.equal(htmlErr.ok, false);
+  assert.equal(htmlErr.isHtmlFallback, true);
+  assert.match(htmlErr.error || '', /waking up|restarting/i);
 
+  const apiErr = parseJsonBody('{"error":"Chromium missing"}', 503, 'VM failed');
+  assert.equal(apiErr.ok, false);
+  assert.equal(apiErr.isHtmlFallback, false);
+  assert.equal(apiErr.error, 'Chromium missing');
+
+  const okJson = parseJsonBody<{ sessionId: string }>('{"sessionId":"abc"}', 201);
+  assert.equal(okJson.ok, true);
+  assert.equal(okJson.data?.sessionId, 'abc');
+});
 

@@ -607,5 +607,73 @@ export function isValidVmTransferId(id: string): boolean {
   return /^[a-zA-Z0-9-]{8,80}$/.test(id);
 }
 
+export interface ParsedJsonResult<T> {
+  ok: boolean;
+  status: number;
+  data: T | null;
+  error: string | null;
+  isHtmlFallback: boolean;
+}
 
+/**
+ * Safely parses an HTTP text body that might unexpectedly contain an HTML proxy
+ * or startup page ("<!DOCTYPE html>...") instead of JSON.
+ */
+export function parseJsonBody<T = Record<string, unknown>>(
+  rawText: string,
+  status: number,
+  fallbackError = 'Server returned an unexpected response.'
+): ParsedJsonResult<T> {
+  const trimmed = (rawText || '').trim();
+  const isHtmlFallback = /^<(?:!doctype|html|head|body|title|pre)\b/i.test(trimmed);
+
+  if (!trimmed) {
+    return {
+      ok: status >= 200 && status < 300,
+      status,
+      data: null,
+      error: status >= 200 && status < 300 ? null : `${fallbackError} (HTTP ${status})`,
+      isHtmlFallback: false,
+    };
+  }
+
+  if (isHtmlFallback) {
+    return {
+      ok: false,
+      status,
+      data: null,
+      error: 'The Live VM backend is still waking up or restarting. Please wait a moment and try again.',
+      isHtmlFallback: true,
+    };
+  }
+
+  try {
+    const parsed = JSON.parse(trimmed) as T & { error?: unknown };
+    const ok = status >= 200 && status < 300;
+    const serverError = typeof parsed?.error === 'string' && parsed.error.trim() ? parsed.error : null;
+    return {
+      ok,
+      status,
+      data: parsed,
+      error: ok ? null : serverError || `${fallbackError} (HTTP ${status})`,
+      isHtmlFallback: false,
+    };
+  } catch {
+    return {
+      ok: false,
+      status,
+      data: null,
+      error: `${fallbackError} (HTTP ${status})`,
+      isHtmlFallback: false,
+    };
+  }
+}
+
+export async function readJsonResponse<T = Record<string, unknown>>(
+  res: Response,
+  fallbackError = 'Request failed.'
+): Promise<ParsedJsonResult<T>> {
+  const rawText = await res.text().catch(() => '');
+  return parseJsonBody<T>(rawText, res.status, fallbackError);
+}
 

@@ -5,13 +5,21 @@ import os from 'node:os';
 import path from 'node:path';
 import type { IncomingMessage } from 'node:http';
 import type { Server } from 'node:http';
-import puppeteer, { type Browser, type CDPSession, type KeyInput, type Page } from 'puppeteer-core';
+import puppeteer, {
+  type Browser,
+  type CDPSession,
+  type FileChooser,
+  type KeyInput,
+  type Page,
+} from 'puppeteer-core';
 import { WebSocketServer, type WebSocket } from 'ws';
 import {
   encodeVmPcmPacket,
   hasNonSilentPcm16,
   isSafeExternalUrl,
   isValidMirrorId,
+  isValidVmTransferId,
+  sanitizeTransferFilename,
 } from '../utils/browserLogic.ts';
 
 export type PublicUrlAsserter = (rawUrl: string) => Promise<URL>;
@@ -20,10 +28,27 @@ const VM_USER_AGENT =
   'Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36';
 const PCM_TARGET_RATE = 24000;
 const PCM_FRAME_BYTES = 1920; // 40ms @ 24kHz mono Int16
+const MAX_VM_UPLOAD_BYTES = 25 * 1024 * 1024;
+const MAX_VM_UPLOAD_FILES = 10;
+const MAX_VM_DOWNLOAD_BYTES = 100 * 1024 * 1024;
 
 interface VmClientMessage {
-  type: 'init' | 'navigate' | 'back' | 'forward' | 'reload' | 'stop' | 'resize' | 'mouse' | 'key' | 'paste' | 'media' | 'ping';
+  type:
+    | 'init'
+    | 'navigate'
+    | 'back'
+    | 'forward'
+    | 'reload'
+    | 'stop'
+    | 'resize'
+    | 'mouse'
+    | 'key'
+    | 'paste'
+    | 'media'
+    | 'fileChooserCancel'
+    | 'ping';
   url?: string;
+  requestId?: string;
   width?: number;
   height?: number;
   action?: 'move' | 'down' | 'up' | 'click' | 'dblclick' | 'wheel' | 'togglePlay' | 'setVolume' | 'setMuted';
@@ -51,11 +76,29 @@ interface SidecarState {
   gen: number;
 }
 
+interface VmDownloadEntry {
+  guid: string;
+  filename: string;
+  filePath: string;
+  bytes: number;
+  ready: boolean;
+  createdAt: number;
+}
+
+interface VmFileChooserEntry {
+  requestId: string;
+  chooser: FileChooser;
+  multiple: boolean;
+  stagedPaths: string[];
+  createdAt: number;
+}
+
 interface VmSession {
   id: string;
   browser: Browser;
   page: Page;
   cdp: CDPSession;
+  browserCdp: CDPSession;
   ws: WebSocket | null;
   url: string;
   title: string;
@@ -67,6 +110,12 @@ interface VmSession {
   audioEnabled: boolean;
   volume: number;
   closed: boolean;
+  // Session-confined temp directories for bidirectional file transfers
+  vmRootDir: string;
+  downloadDir: string;
+  uploadDir: string;
+  downloads: Map<string, VmDownloadEntry>;
+  pendingFileChoosers: Map<string, VmFileChooserEntry>;
   // OS-level PulseAudio monitor (used with full Chromium in Render Docker)
   pulseSinkName: string | null;
   pulseModuleId: string | null;
@@ -538,8 +587,23 @@ export async function destroyVmSession(sessionId: string): Promise<boolean> {
     session.pulseSinkName = null;
   }
 
+  for (const entry of session.pendingFileChoosers.values()) {
+    try {
+      await entry.chooser.cancel().catch(() => {});
+    } catch {
+      // ignore
+    }
+  }
+  session.pendingFileChoosers.clear();
+  session.downloads.clear();
+
   try {
     await session.cdp.send('Page.stopScreencast').catch(() => {});
+  } catch {
+    // ignore
+  }
+  try {
+    await session.browserCdp.detach().catch(() => {});
   } catch {
     // ignore
   }
@@ -552,6 +616,11 @@ export async function destroyVmSession(sessionId: string): Promise<boolean> {
     await session.browser.close();
   } catch {
     // ignore
+  }
+  try {
+    fs.rmSync(session.vmRootDir, { recursive: true, force: true });
+  } catch {
+    // ignore temp cleanup failure
   }
   return true;
 }
@@ -935,6 +1004,71 @@ const VM_MEDIA_BRIDGE_SCRIPT = `
     setTimeout(inspectMedia, 60);
   };
 
+  // Bridge File System Access API (window.showOpenFilePicker) into native <input type="file">
+  // so modern Import buttons automatically open the host OS file manager picker
+  if (!window.__zenFilePickerBridge) {
+    window.__zenFilePickerBridge = true;
+    window.showOpenFilePicker = function (options) {
+      return new Promise((resolve, reject) => {
+        const input = document.createElement('input');
+        input.type = 'file';
+        input.style.position = 'fixed';
+        input.style.left = '-9999px';
+        input.style.top = '-9999px';
+        input.style.opacity = '0';
+        input.multiple = Boolean(options && options.multiple);
+        try {
+          if (options && Array.isArray(options.types)) {
+            const accepts = [];
+            for (const t of options.types) {
+              if (t && t.accept && typeof t.accept === 'object') {
+                for (const mime of Object.keys(t.accept)) {
+                  const exts = t.accept[mime];
+                  if (Array.isArray(exts)) accepts.push(...exts);
+                  else if (typeof exts === 'string') accepts.push(exts);
+                  if (mime) accepts.push(mime);
+                }
+              }
+            }
+            if (accepts.length > 0) input.accept = accepts.join(',');
+          }
+        } catch {}
+
+        let settled = false;
+        const cleanup = () => {
+          try { input.remove(); } catch {}
+        };
+        input.addEventListener('change', () => {
+          if (settled) return;
+          settled = true;
+          const files = Array.from(input.files || []);
+          cleanup();
+          if (files.length === 0) {
+            reject(new DOMException('The user aborted a request.', 'AbortError'));
+            return;
+          }
+          resolve(
+            files.map((file) => ({
+              kind: 'file',
+              name: file.name,
+              getFile: async () => file,
+              isSameEntry: async () => false,
+            }))
+          );
+        });
+        input.addEventListener('cancel', () => {
+          if (settled) return;
+          settled = true;
+          cleanup();
+          reject(new DOMException('The user aborted a request.', 'AbortError'));
+        });
+
+        (document.body || document.documentElement).appendChild(input);
+        input.click();
+      });
+    };
+  }
+
   setInterval(inspectMedia, 750);
   document.addEventListener('play', inspectMedia, true);
   document.addEventListener('playing', inspectMedia, true);
@@ -943,6 +1077,177 @@ const VM_MEDIA_BRIDGE_SCRIPT = `
   document.addEventListener('ended', inspectMedia, true);
 })();
 `;
+
+function resolveConfinedPath(baseDir: string, candidatePath: string): string | null {
+  const baseResolved = path.resolve(baseDir);
+  const fullResolved = path.resolve(candidatePath);
+  if (!fullResolved.startsWith(baseResolved + path.sep)) return null;
+  return fullResolved;
+}
+
+async function armFileChooserLoop(session: VmSession): Promise<void> {
+  while (!session.closed) {
+    let chooser: FileChooser;
+    try {
+      chooser = await session.page.waitForFileChooser({ timeout: 0 });
+    } catch {
+      break;
+    }
+    if (session.closed) {
+      void chooser.cancel().catch(() => {});
+      break;
+    }
+
+    while (session.pendingFileChoosers.size >= 5) {
+      const oldestKey = session.pendingFileChoosers.keys().next().value;
+      if (!oldestKey) break;
+      const oldEntry = session.pendingFileChoosers.get(oldestKey);
+      session.pendingFileChoosers.delete(oldestKey);
+      if (oldEntry) void oldEntry.chooser.cancel().catch(() => {});
+    }
+
+    const requestId = crypto.randomUUID();
+    const multiple = chooser.isMultiple();
+    session.pendingFileChoosers.set(requestId, {
+      requestId,
+      chooser,
+      multiple,
+      stagedPaths: [],
+      createdAt: Date.now(),
+    });
+
+    resetIdleTimer(session);
+    sendJson(session.ws, {
+      type: 'fileChooser',
+      requestId,
+      multiple,
+    });
+  }
+}
+
+export function getVmDownloadFile(
+  sessionId: string,
+  guid: string
+): { filePath: string; filename: string; bytes: number } | null {
+  if (!isValidMirrorId(sessionId) || !isValidVmTransferId(guid)) return null;
+  const session = sessions.get(sessionId);
+  if (!session || session.closed) return null;
+
+  const entry = session.downloads.get(guid);
+  if (!entry || !entry.ready) return null;
+
+  const confined = resolveConfinedPath(session.downloadDir, entry.filePath);
+  if (!confined) return null;
+
+  try {
+    const stat = fs.statSync(confined);
+    if (!stat.isFile() || stat.size > MAX_VM_DOWNLOAD_BYTES) return null;
+    return {
+      filePath: confined,
+      filename: entry.filename,
+      bytes: stat.size,
+    };
+  } catch {
+    return null;
+  }
+}
+
+export async function stageVmUploadFile(
+  sessionId: string,
+  requestId: string,
+  rawFilename: string,
+  data: Buffer,
+  finalize: boolean
+): Promise<{ ok: boolean; finalized: boolean; fileCount: number; error?: string; status?: number }> {
+  if (!isValidMirrorId(sessionId) || !isValidVmTransferId(requestId)) {
+    return { ok: false, finalized: false, fileCount: 0, error: 'Invalid upload identifier.', status: 400 };
+  }
+  const session = sessions.get(sessionId);
+  if (!session || session.closed) {
+    return { ok: false, finalized: false, fileCount: 0, error: 'Live VM session not found.', status: 404 };
+  }
+  const entry = session.pendingFileChoosers.get(requestId);
+  if (!entry) {
+    return {
+      ok: false,
+      finalized: false,
+      fileCount: 0,
+      error: 'No matching file picker request is active in this Live VM session.',
+      status: 404,
+    };
+  }
+  if (!Buffer.isBuffer(data) || data.byteLength === 0) {
+    return { ok: false, finalized: false, fileCount: entry.stagedPaths.length, error: 'Uploaded file is empty.', status: 400 };
+  }
+  if (data.byteLength > MAX_VM_UPLOAD_BYTES) {
+    return {
+      ok: false,
+      finalized: false,
+      fileCount: entry.stagedPaths.length,
+      error: 'File exceeds the 25 MB VM upload limit.',
+      status: 413,
+    };
+  }
+  if (entry.stagedPaths.length >= MAX_VM_UPLOAD_FILES) {
+    return {
+      ok: false,
+      finalized: false,
+      fileCount: entry.stagedPaths.length,
+      error: 'Maximum of 10 files per import reached.',
+      status: 400,
+    };
+  }
+  if (!entry.multiple && entry.stagedPaths.length >= 1) {
+    return {
+      ok: false,
+      finalized: false,
+      fileCount: entry.stagedPaths.length,
+      error: 'This site only accepts a single file.',
+      status: 400,
+    };
+  }
+
+  resetIdleTimer(session);
+  const safeName = sanitizeTransferFilename(rawFilename, 'upload.bin');
+  const reqDir = resolveConfinedPath(session.uploadDir, path.join(session.uploadDir, requestId));
+  if (!reqDir) {
+    return { ok: false, finalized: false, fileCount: entry.stagedPaths.length, error: 'Invalid upload directory.', status: 400 };
+  }
+  fs.mkdirSync(reqDir, { recursive: true });
+  let candidatePath = resolveConfinedPath(reqDir, path.join(reqDir, safeName));
+  if (!candidatePath) {
+    return { ok: false, finalized: false, fileCount: entry.stagedPaths.length, error: 'Invalid upload file path.', status: 400 };
+  }
+  if (fs.existsSync(candidatePath)) {
+    const ext = path.extname(safeName);
+    const stem = ext ? safeName.slice(0, -ext.length) : safeName;
+    candidatePath = resolveConfinedPath(reqDir, path.join(reqDir, `${stem}-${entry.stagedPaths.length + 1}${ext}`));
+    if (!candidatePath) {
+      return { ok: false, finalized: false, fileCount: entry.stagedPaths.length, error: 'Invalid upload file path.', status: 400 };
+    }
+  }
+
+  fs.writeFileSync(candidatePath, data);
+  entry.stagedPaths.push(candidatePath);
+
+  if (!finalize) {
+    return { ok: true, finalized: false, fileCount: entry.stagedPaths.length };
+  }
+
+  session.pendingFileChoosers.delete(requestId);
+  try {
+    await entry.chooser.accept(entry.stagedPaths);
+    return { ok: true, finalized: true, fileCount: entry.stagedPaths.length };
+  } catch (err) {
+    return {
+      ok: false,
+      finalized: false,
+      fileCount: entry.stagedPaths.length,
+      error: err instanceof Error ? err.message : 'Failed to deliver selected file to VM page.',
+      status: 409,
+    };
+  }
+}
 
 export async function createVmSession(
   initialUrl: string,
@@ -1025,12 +1330,20 @@ export async function createVmSession(
   const pages = await browser.pages();
   const page = pages[0] ?? (await browser.newPage());
   const cdp = await page.createCDPSession();
+  const browserCdp = await browser.target().createCDPSession();
+
+  const vmRootDir = path.join(os.tmpdir(), 'chrome-zen-vm', id);
+  const downloadDir = path.join(vmRootDir, 'downloads');
+  const uploadDir = path.join(vmRootDir, 'uploads');
+  fs.mkdirSync(downloadDir, { recursive: true });
+  fs.mkdirSync(uploadDir, { recursive: true });
 
   const session: VmSession = {
     id,
     browser,
     page,
     cdp,
+    browserCdp,
     ws: null,
     url: safeUrl.toString(),
     title: safeUrl.hostname,
@@ -1042,6 +1355,11 @@ export async function createVmSession(
     audioEnabled: true,
     volume: 1,
     closed: false,
+    vmRootDir,
+    downloadDir,
+    uploadDir,
+    downloads: new Map(),
+    pendingFileChoosers: new Map(),
     pulseSinkName: chosenPulseSink?.sinkName ?? null,
     pulseModuleId: chosenPulseSink?.moduleId ?? null,
     parecProc: null,
@@ -1056,6 +1374,106 @@ export async function createVmSession(
   if (session.pulseSinkName) {
     startPulseCapture(session);
   }
+
+  // Intercept browser downloads across all targets & iframes cleanly
+  await browserCdp
+    .send('Browser.setDownloadBehavior', {
+      behavior: 'allowAndName',
+      downloadPath: downloadDir,
+      eventsEnabled: true,
+    })
+    .catch(() => {});
+
+  browserCdp.on(
+    'Browser.downloadWillBegin',
+    (ev: { guid?: string; suggestedFilename?: string }) => {
+      if (session.closed || !ev.guid || !isValidVmTransferId(ev.guid)) return;
+      const confined = resolveConfinedPath(session.downloadDir, path.join(session.downloadDir, ev.guid));
+      if (!confined) return;
+      const filename = sanitizeTransferFilename(ev.suggestedFilename, 'download');
+      while (session.downloads.size >= 20) {
+        const oldestKey = session.downloads.keys().next().value;
+        if (!oldestKey) break;
+        const old = session.downloads.get(oldestKey);
+        session.downloads.delete(oldestKey);
+        if (old?.filePath) {
+          try {
+            fs.unlinkSync(old.filePath);
+          } catch {
+            // ignore
+          }
+        }
+      }
+      session.downloads.set(ev.guid, {
+        guid: ev.guid,
+        filename,
+        filePath: confined,
+        bytes: 0,
+        ready: false,
+        createdAt: Date.now(),
+      });
+    }
+  );
+
+  browserCdp.on(
+    'Browser.downloadProgress',
+    (ev: { guid?: string; state?: string; filePath?: string; receivedBytes?: number }) => {
+      if (session.closed || !ev.guid || !isValidVmTransferId(ev.guid)) return;
+      const entry = session.downloads.get(ev.guid);
+      if (!entry) return;
+
+      if (ev.state === 'canceled') {
+        session.downloads.delete(ev.guid);
+        try {
+          if (fs.existsSync(entry.filePath)) fs.unlinkSync(entry.filePath);
+        } catch {
+          // ignore
+        }
+        return;
+      }
+
+      if (ev.state === 'completed') {
+        const candidatePath =
+          typeof ev.filePath === 'string' && ev.filePath.trim() ? ev.filePath : entry.filePath;
+        const confined = resolveConfinedPath(session.downloadDir, candidatePath);
+        if (!confined) {
+          session.downloads.delete(ev.guid);
+          return;
+        }
+        try {
+          const stat = fs.statSync(confined);
+          if (!stat.isFile() || stat.size > MAX_VM_DOWNLOAD_BYTES) {
+            session.downloads.delete(ev.guid);
+            try {
+              fs.unlinkSync(confined);
+            } catch {
+              // ignore
+            }
+            sendJson(session.ws, {
+              type: 'error',
+              message: 'Downloaded file exceeded the 100 MB safety limit.',
+            });
+            return;
+          }
+          entry.filePath = confined;
+          entry.bytes = stat.size;
+          entry.ready = true;
+          resetIdleTimer(session);
+          sendJson(session.ws, {
+            type: 'downloadReady',
+            guid: entry.guid,
+            filename: entry.filename,
+            bytes: entry.bytes,
+            downloadUrl: `/api/vm/session/${session.id}/download/${entry.guid}`,
+          });
+        } catch {
+          session.downloads.delete(ev.guid);
+        }
+      }
+    }
+  );
+
+  void armFileChooserLoop(session);
 
   await page.setUserAgent(VM_USER_AGENT);
   await page.setViewport({ width: safeWidth, height: safeHeight, deviceScaleFactor: 1 });
@@ -1405,6 +1823,26 @@ async function handleVmMessage(
       }
       break;
     }
+
+    case 'fileChooserCancel': {
+      const reqId = typeof rawMsg.requestId === 'string' ? rawMsg.requestId : '';
+      if (!isValidVmTransferId(reqId)) break;
+      const entry = session.pendingFileChoosers.get(reqId);
+      if (!entry) break;
+      session.pendingFileChoosers.delete(reqId);
+      await entry.chooser.cancel().catch(() => {});
+      for (const p of entry.stagedPaths) {
+        const confined = resolveConfinedPath(session.uploadDir, p);
+        if (confined) {
+          try {
+            fs.unlinkSync(confined);
+          } catch {
+            // ignore
+          }
+        }
+      }
+      break;
+    }
   }
 }
 
@@ -1462,6 +1900,14 @@ export function attachVmWebSocketServer(httpServer: Server, assertPublicDestinat
       height: session.height,
       audioBackend: session.pulseSinkName ? 'pulseaudio' : 'bridge',
     });
+
+    for (const pending of session.pendingFileChoosers.values()) {
+      sendJson(ws, {
+        type: 'fileChooser',
+        requestId: pending.requestId,
+        multiple: pending.multiple,
+      });
+    }
 
     void startScreencast(session);
 

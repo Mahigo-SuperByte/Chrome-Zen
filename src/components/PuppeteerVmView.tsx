@@ -10,9 +10,12 @@ import {
   MonitorPlay,
   WifiOff,
   Keyboard,
+  Upload,
+  Download,
+  X,
 } from 'lucide-react';
 
-import { decodeVmPcmPacket } from '../utils/browserLogic';
+import { decodeVmPcmPacket, formatBytes, readJsonResponse } from '../utils/browserLogic';
 
 interface PuppeteerVmViewProps {
   url: string;
@@ -52,6 +55,10 @@ export const PuppeteerVmView: React.FC<PuppeteerVmViewProps> = ({
   const gainNodeRef = useRef<GainNode | null>(null);
   const nextPlayTimeRef = useRef<number>(0);
 
+  // Host OS file picker & system download bridge refs
+  const fileInputRef = useRef<HTMLInputElement>(null);
+  const pendingChooserRef = useRef<{ requestId: string; multiple: boolean } | null>(null);
+
   const [status, setStatus] = useState<'starting' | 'connecting' | 'connected' | 'error'>('starting');
   const [errorMessage, setErrorMessage] = useState<string | null>(null);
   const [pageLoading, setPageLoading] = useState(false);
@@ -67,11 +74,18 @@ export const PuppeteerVmView: React.FC<PuppeteerVmViewProps> = ({
     audioMode: 'idle',
   });
   const [audioChunksReceived, setAudioChunksReceived] = useState(0);
+  const [pendingChooser, setPendingChooser] = useState<{ requestId: string; multiple: boolean } | null>(null);
+  const [uploadingFile, setUploadingFile] = useState(false);
+  const [recentDownload, setRecentDownload] = useState<{ filename: string; downloadUrl: string; bytes: number } | null>(null);
+  const [transferNotice, setTransferNotice] = useState<string | null>(null);
 
   const vmMutedRef = useRef(vmMuted);
   vmMutedRef.current = vmMuted;
   const vmVolumeRef = useRef(vmVolume);
   vmVolumeRef.current = vmVolume;
+  const statusRef = useRef(status);
+  statusRef.current = status;
+  pendingChooserRef.current = pendingChooser;
 
   const ensureAudioContext = useCallback((fromUserGesture = false) => {
     if (!audioCtxRef.current) {
@@ -169,6 +183,16 @@ export const PuppeteerVmView: React.FC<PuppeteerVmViewProps> = ({
     }
   }, []);
 
+  const triggerSystemDownload = useCallback((downloadUrl: string, filename: string) => {
+    const link = document.createElement('a');
+    link.href = downloadUrl;
+    link.download = filename;
+    link.style.display = 'none';
+    document.body.appendChild(link);
+    link.click();
+    link.remove();
+  }, []);
+
   const destroyCurrentSession = useCallback(() => {
     if (wsRef.current) {
       try {
@@ -183,6 +207,11 @@ export const PuppeteerVmView: React.FC<PuppeteerVmViewProps> = ({
     if (oldId) {
       void fetch(`/api/vm/session/${encodeURIComponent(oldId)}`, { method: 'DELETE' }).catch(() => {});
     }
+    pendingChooserRef.current = null;
+    setPendingChooser(null);
+    setUploadingFile(false);
+    setRecentDownload(null);
+    setTransferNotice(null);
     onMediaChange?.(false);
   }, [onMediaChange]);
 
@@ -200,22 +229,37 @@ export const PuppeteerVmView: React.FC<PuppeteerVmViewProps> = ({
       vmSizeRef.current = { width, height };
 
       try {
-        const res = await fetch('/api/vm/session', {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({ url: targetUrl, width, height }),
-        });
-        const data = await res.json();
-        if (!res.ok) {
-          throw new Error(data.error || 'Could not launch Puppeteer VM.');
+        let parsed: Awaited<ReturnType<typeof readJsonResponse<{ sessionId?: string; url?: string; title?: string }>>> | null = null;
+        for (let attempt = 0; attempt < 3; attempt++) {
+          const res = await fetch('/api/vm/session', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ url: targetUrl, width, height }),
+          });
+          parsed = await readJsonResponse<{ sessionId?: string; url?: string; title?: string }>(
+            res,
+            'Could not launch Puppeteer VM.'
+          );
+          if (parsed.ok) break;
+          const retryable = parsed.isHtmlFallback || res.status === 502 || res.status === 503 || res.status === 504;
+          if (!retryable || attempt === 2) break;
+          await new Promise((r) => setTimeout(r, 900 * (attempt + 1)));
+          if (activeUrlRef.current !== targetUrl && connectedUrlRef.current !== targetUrl) return;
+        }
+        if (!parsed?.ok || !parsed.data?.sessionId) {
+          throw new Error(parsed?.error || 'Could not launch Puppeteer VM.');
+        }
+        const data = parsed.data;
+        const sessionId = data.sessionId;
+        if (!sessionId) {
+          throw new Error('Live VM returned an incomplete session response.');
         }
         if (activeUrlRef.current !== targetUrl && connectedUrlRef.current !== targetUrl) {
           // Stale session if user navigated away while booting
-          void fetch(`/api/vm/session/${encodeURIComponent(data.sessionId)}`, { method: 'DELETE' }).catch(() => {});
+          void fetch(`/api/vm/session/${encodeURIComponent(sessionId)}`, { method: 'DELETE' }).catch(() => {});
           return;
         }
 
-        const sessionId = data.sessionId as string;
         sessionIdRef.current = sessionId;
         connectedUrlRef.current = data.url || targetUrl;
         if (data.url && data.title) {
@@ -289,8 +333,40 @@ export const PuppeteerVmView: React.FC<PuppeteerVmViewProps> = ({
             } else if (msg.type === 'audio' && typeof msg.pcm === 'string') {
               setAudioChunksReceived((c) => c + 1);
               playPcmChunk(msg.pcm, typeof msg.sampleRate === 'number' ? msg.sampleRate : 24000);
+            } else if (msg.type === 'fileChooser' && typeof msg.requestId === 'string') {
+              const nextChooser = { requestId: msg.requestId, multiple: Boolean(msg.multiple) };
+              pendingChooserRef.current = nextChooser;
+              setPendingChooser(nextChooser);
+              setTransferNotice(null);
+              const input = fileInputRef.current;
+              if (input) {
+                input.multiple = nextChooser.multiple;
+                input.value = '';
+                try {
+                  input.click();
+                } catch {
+                  // Fallback button in VM bar handles manual user activation
+                }
+              }
+            } else if (
+              msg.type === 'downloadReady' &&
+              typeof msg.downloadUrl === 'string' &&
+              typeof msg.filename === 'string'
+            ) {
+              const dl = {
+                filename: msg.filename,
+                downloadUrl: msg.downloadUrl,
+                bytes: typeof msg.bytes === 'number' ? msg.bytes : 0,
+              };
+              setRecentDownload(dl);
+              setTransferNotice(null);
+              triggerSystemDownload(dl.downloadUrl, dl.filename);
             } else if (msg.type === 'error' && typeof msg.message === 'string') {
-              setErrorMessage(msg.message);
+              if (statusRef.current === 'connected') {
+                setTransferNotice(msg.message);
+              } else {
+                setErrorMessage(msg.message);
+              }
             }
           } catch {
             // ignore malformed frame
@@ -313,7 +389,7 @@ export const PuppeteerVmView: React.FC<PuppeteerVmViewProps> = ({
         setErrorMessage(err instanceof Error ? err.message : 'Unable to start Puppeteer Live VM.');
       }
     },
-    [destroyCurrentSession, onMediaChange, onMetaChange, playPcmChunk, scheduleSamples, sendMsg]
+    [destroyCurrentSession, onMediaChange, onMetaChange, playPcmChunk, scheduleSamples, sendMsg, triggerSystemDownload]
   );
 
   // Boot VM session initially or navigate existing session when URL changes externally
@@ -361,6 +437,23 @@ export const PuppeteerVmView: React.FC<PuppeteerVmViewProps> = ({
     return () => {
       if (timer) clearTimeout(timer);
       ro.disconnect();
+    };
+  }, [sendMsg]);
+
+  // Cancel pending VM file chooser if user closes the OS file manager without choosing a file
+  useEffect(() => {
+    const input = fileInputRef.current;
+    if (!input) return;
+    const handleNativeCancel = () => {
+      const active = pendingChooserRef.current;
+      if (!active) return;
+      pendingChooserRef.current = null;
+      setPendingChooser(null);
+      sendMsg({ type: 'fileChooserCancel', requestId: active.requestId });
+    };
+    input.addEventListener('cancel', handleNativeCancel);
+    return () => {
+      input.removeEventListener('cancel', handleNativeCancel);
     };
   }, [sendMsg]);
 
@@ -487,6 +580,64 @@ export const PuppeteerVmView: React.FC<PuppeteerVmViewProps> = ({
     setVmVolume(nextVol);
     if (nextVol > 0 && vmMuted) setVmMuted(false);
     sendMsg({ type: 'media', action: 'setVolume', volume: nextVol });
+  };
+
+  const handleCancelFileChooser = useCallback(() => {
+    const active = pendingChooserRef.current;
+    pendingChooserRef.current = null;
+    setPendingChooser(null);
+    if (active) {
+      sendMsg({ type: 'fileChooserCancel', requestId: active.requestId });
+    }
+  }, [sendMsg]);
+
+  const handleFileInputChange = async (e: React.ChangeEvent<HTMLInputElement>) => {
+    const files = Array.from(e.target.files ?? []);
+    e.target.value = '';
+    const active = pendingChooserRef.current;
+    const sid = sessionIdRef.current;
+    if (!active || !sid) return;
+
+    if (files.length === 0) {
+      handleCancelFileChooser();
+      return;
+    }
+
+    setUploadingFile(true);
+    setTransferNotice(null);
+    try {
+      const maxFiles = active.multiple ? files.slice(0, 10) : files.slice(0, 1);
+      for (let i = 0; i < maxFiles.length; i++) {
+        const file = maxFiles[i];
+        const finalize = i === maxFiles.length - 1 ? '1' : '0';
+        const res = await fetch(
+          `/api/vm/session/${encodeURIComponent(sid)}/upload/${encodeURIComponent(active.requestId)}?finalize=${finalize}`,
+          {
+            method: 'POST',
+            headers: {
+              'Content-Type': 'application/octet-stream',
+              'X-File-Name': encodeURIComponent(file.name),
+            },
+            body: file,
+          }
+        );
+        const uploaded = await readJsonResponse(res, 'Could not import selected file into VM.');
+        if (!uploaded.ok) {
+          throw new Error(uploaded.error || 'Could not import selected file into VM.');
+        }
+      }
+      pendingChooserRef.current = null;
+      setPendingChooser(null);
+      setTransferNotice(
+        maxFiles.length === 1
+          ? `Imported ${maxFiles[0].name}`
+          : `Imported ${maxFiles.length} files`
+      );
+    } catch (err) {
+      setTransferNotice(err instanceof Error ? err.message : 'File import failed.');
+    } finally {
+      setUploadingFile(false);
+    }
   };
 
   const needsGestureUnlock = !vmMuted && audioCtxState === 'suspended' && (audioChunksReceived > 0 || media.playing);
@@ -618,6 +769,95 @@ export const PuppeteerVmView: React.FC<PuppeteerVmViewProps> = ({
           </span>
         </div>
       </div>
+
+      {/* Hidden native OS file picker driven by VM fileChooser requests */}
+      <input
+        ref={fileInputRef}
+        type="file"
+        aria-label="Choose file to import into Live VM"
+        multiple={Boolean(pendingChooser?.multiple)}
+        onChange={handleFileInputChange}
+        className="hidden"
+      />
+
+      {/* Active OS File Transfer Bar (Import prompt or System Download confirmation) */}
+      {(pendingChooser || uploadingFile || recentDownload || transferNotice) && (
+        <div className="bg-[#EFEAF8] border-b border-[#DED5EE] px-4 py-1.5 flex flex-wrap items-center justify-between gap-2 text-xs shrink-0">
+          <div className="flex flex-wrap items-center gap-3 min-w-0">
+            {pendingChooser && (
+              <div className="flex items-center gap-2">
+                <span className="text-[#2E223D] font-medium">
+                  {uploadingFile
+                    ? 'Uploading selected file to VM…'
+                    : pendingChooser.multiple
+                      ? 'Site requested files from your computer'
+                      : 'Site requested a file from your computer'}
+                </span>
+                <button
+                  type="button"
+                  disabled={uploadingFile}
+                  onClick={() => fileInputRef.current?.click()}
+                  className="inline-flex items-center gap-1.5 px-3 py-1 rounded-lg bg-[#4A237A] hover:bg-[#3A1B61] disabled:opacity-50 text-white font-medium whitespace-nowrap"
+                >
+                  <Upload className="w-3.5 h-3.5" />
+                  <span>{pendingChooser.multiple ? 'Choose Files' : 'Choose File'}</span>
+                </button>
+                <button
+                  type="button"
+                  disabled={uploadingFile}
+                  onClick={handleCancelFileChooser}
+                  className="px-2.5 py-1 rounded-lg border border-[#D4C9E8] bg-white hover:bg-[#F7F4FC] text-[#4E465E] font-medium whitespace-nowrap"
+                >
+                  Cancel
+                </button>
+              </div>
+            )}
+
+            {recentDownload && (
+              <div className="flex items-center gap-2 text-[#2E223D]">
+                <Download className="w-3.5 h-3.5 text-[#4A237A] shrink-0" />
+                <span className="truncate max-w-[260px] font-medium">
+                  Downloaded {recentDownload.filename}
+                </span>
+                {recentDownload.bytes > 0 && (
+                  <span className="text-[#655B75] tabular-nums">
+                    · {formatBytes(recentDownload.bytes)}
+                  </span>
+                )}
+                <a
+                  href={recentDownload.downloadUrl}
+                  download={recentDownload.filename}
+                  className="text-[#4A237A] underline hover:text-[#3A1B61] whitespace-nowrap font-medium"
+                >
+                  Save again
+                </a>
+                <button
+                  type="button"
+                  onClick={() => setRecentDownload(null)}
+                  aria-label="Dismiss download notice"
+                  className="p-0.5 rounded hover:bg-[#E2DAF0] text-[#655B75]"
+                >
+                  <X className="w-3.5 h-3.5" />
+                </button>
+              </div>
+            )}
+
+            {transferNotice && !pendingChooser && (
+              <div className="flex items-center gap-2 text-[#4A237A]">
+                <span className="font-medium">{transferNotice}</span>
+                <button
+                  type="button"
+                  onClick={() => setTransferNotice(null)}
+                  aria-label="Dismiss transfer notice"
+                  className="p-0.5 rounded hover:bg-[#E2DAF0] text-[#655B75]"
+                >
+                  <X className="w-3.5 h-3.5" />
+                </button>
+              </div>
+            )}
+          </div>
+        </div>
+      )}
 
       {/* Interactive Screencast Canvas (Zero <iframe> tags) */}
       <div

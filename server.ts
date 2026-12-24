@@ -1,5 +1,6 @@
 import express from 'express';
 import dns from 'node:dns/promises';
+import fs from 'node:fs';
 import http from 'node:http';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -10,8 +11,10 @@ import {
   isPrivateIp,
   isSafeExternalUrl,
   isValidMirrorId,
+  isValidVmTransferId,
   estimateReadingMinutes,
   sanitizeHref,
+  sanitizeTransferFilename,
   sanitizeZipPath,
 } from './src/utils/browserLogic.ts';
 import {
@@ -30,7 +33,9 @@ import {
   createVmSession,
   destroyVmSession,
   getVmCapabilities,
+  getVmDownloadFile,
   shutdownAllVmSessions,
+  stageVmUploadFile,
 } from './src/server/puppeteerVm.ts';
 import type { RenderedBlock, RenderedPage, SearchResultItem } from './src/types.ts';
 
@@ -346,6 +351,75 @@ app.delete('/api/vm/session/:id', async (req, res) => {
   const deleted = await destroyVmSession(id);
   res.json({ deleted });
 });
+
+// Stream a file downloaded inside the Puppeteer VM directly to the user's system browser
+app.get('/api/vm/session/:id/download/:guid', (req, res) => {
+  const { id, guid } = req.params;
+  if (!isValidMirrorId(id) || !isValidVmTransferId(guid)) {
+    res.status(400).json({ error: 'Invalid VM download identifier.' });
+    return;
+  }
+  const entry = getVmDownloadFile(id, guid);
+  if (!entry) {
+    res.status(404).json({ error: 'VM download not found or expired.' });
+    return;
+  }
+
+  const safeName = sanitizeTransferFilename(entry.filename, 'download');
+  const asciiFallback = safeName.replace(/["\\;\r\n]/g, '_').replace(/[^\x20-\x7e]/g, '_') || 'download';
+  const encodedStar = encodeURIComponent(safeName).replace(/['()*]/g, (ch) => `%${ch.charCodeAt(0).toString(16).toUpperCase()}`);
+
+  res.setHeader('Content-Type', 'application/octet-stream');
+  res.setHeader('X-Content-Type-Options', 'nosniff');
+  res.setHeader(
+    'Content-Disposition',
+    `attachment; filename="${asciiFallback}"; filename*=UTF-8''${encodedStar}`
+  );
+  res.setHeader('Content-Length', String(entry.bytes));
+  res.setHeader('Cache-Control', 'private, no-store');
+
+  const stream = fs.createReadStream(entry.filePath);
+  stream.on('error', () => {
+    if (!res.headersSent) {
+      res.status(404).json({ error: 'Download file could not be read.' });
+    } else {
+      res.end();
+    }
+  });
+  stream.pipe(res);
+});
+
+// Stage & deliver file(s) picked from the user's OS file manager into the VM file chooser
+app.post(
+  '/api/vm/session/:id/upload/:requestId',
+  express.raw({
+    type: ['application/octet-stream', '*/*'],
+    limit: '25mb',
+  }),
+  async (req, res) => {
+    const { id, requestId } = req.params;
+    if (!isValidMirrorId(id) || !isValidVmTransferId(requestId)) {
+      res.status(400).json({ error: 'Invalid VM upload identifier.' });
+      return;
+    }
+
+    const rawHeader = typeof req.headers['x-file-name'] === 'string' ? req.headers['x-file-name'] : 'upload.bin';
+    const rawFilename = sanitizeTransferFilename(rawHeader, 'upload.bin');
+    const finalize = req.query.finalize !== '0';
+    const payload = Buffer.isBuffer(req.body) ? req.body : Buffer.alloc(0);
+
+    const result = await stageVmUploadFile(id, requestId, rawFilename, payload, finalize);
+    if (!result.ok) {
+      res.status(result.status || 400).json({ error: result.error || 'Could not import file into Live VM.' });
+      return;
+    }
+    res.json({
+      ok: true,
+      finalized: result.finalized,
+      fileCount: result.fileCount,
+    });
+  }
+);
 
 // Chrome Zen's own privacy-first open-web search engine (live public web indexes)
 app.get('/api/search', async (req, res) => {
@@ -884,6 +958,20 @@ app.get('/api/mirror/:id/view/*', async (req, res) => {
 });
 
 async function startServer() {
+  // Never fall through to SPA HTML ("<!DOCTYPE ...") on missing /api endpoints or body-parser errors
+  app.use('/api', (_req, res) => {
+    res.status(404).json({ error: 'API endpoint not found.' });
+  });
+  app.use((err: unknown, req: express.Request, res: express.Response, next: express.NextFunction) => {
+    if (req.path.startsWith('/api')) {
+      const status = typeof (err as { status?: number })?.status === 'number' ? (err as { status: number }).status : 500;
+      const msg = err instanceof Error ? err.message : 'Server error.';
+      res.status(status).json({ error: msg });
+      return;
+    }
+    next(err);
+  });
+
   if (!isProduction) {
     const { createServer: createViteServer } = await import('vite');
     const vite = await createViteServer({

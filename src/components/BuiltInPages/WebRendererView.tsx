@@ -19,7 +19,7 @@ import {
   MonitorPlay,
 } from 'lucide-react';
 import type { OfflineMirror, OfflineSnapshot, RenderedPage } from '../../types';
-import { formatBytes, paginateItems, sanitizeHref, shouldAutoFallbackToVm } from '../../utils/browserLogic';
+import { formatBytes, paginateItems, readJsonResponse, sanitizeHref, shouldAutoFallbackToVm } from '../../utils/browserLogic';
 import { MirrorShadowView, type MirrorPageBundleData } from '../MirrorShadowView';
 import { PuppeteerVmView } from '../PuppeteerVmView';
 
@@ -101,14 +101,14 @@ export const WebRendererView: React.FC<WebRendererViewProps> = ({
           headers: { 'Content-Type': 'application/json' },
           body: JSON.stringify({ url: targetUrl, depth, replaceId }),
         });
-        const data = await res.json();
-        if (!res.ok) {
-          throw new Error(data.error || 'Could not mirror this website.');
+        const parsed = await readJsonResponse<OfflineMirror>(res, 'Could not mirror this website.');
+        if (!parsed.ok || !parsed.data) {
+          throw new Error(parsed.error || 'Could not mirror this website.');
         }
         if (activeUrlRef.current !== targetUrl && !targetUrl.startsWith('zen://')) {
           return;
         }
-        const created = data as OfflineMirror;
+        const created = parsed.data;
         setMirror(created);
         setActiveMirrorPath(created.entryPath || 'index.html');
         onMirrorCreated(created, replaceId);
@@ -137,12 +137,12 @@ export const WebRendererView: React.FC<WebRendererViewProps> = ({
       setCurrentPage(1);
       try {
         const res = await fetch(`/api/render?url=${encodeURIComponent(targetUrl)}`);
-        const data = await res.json();
-        if (!res.ok) {
-          throw new Error(data.error || 'Could not load reader view for this website.');
+        const parsed = await readJsonResponse<RenderedPage>(res, 'Could not load reader view for this website.');
+        if (!parsed.ok || !parsed.data) {
+          throw new Error(parsed.error || 'Could not load reader view for this website.');
         }
         if (activeUrlRef.current !== targetUrl) return;
-        setPageData(data as RenderedPage);
+        setPageData(parsed.data);
       } catch (err) {
         if (activeUrlRef.current !== targetUrl) return;
         if (offlineSnapshot) {
@@ -300,11 +300,11 @@ export const WebRendererView: React.FC<WebRendererViewProps> = ({
     const queryPath = activeMirrorPath || mirror.entryPath || 'index.html';
     fetch(`/api/mirror/${encodeURIComponent(mirror.id)}/bundle?path=${encodeURIComponent(queryPath)}`)
       .then(async (res) => {
-        const data = await res.json();
-        if (!res.ok) {
-          throw new Error(data.error || 'Could not load mirrored page bundle.');
+        const parsed = await readJsonResponse<MirrorPageBundleData>(res, 'Could not load mirrored page bundle.');
+        if (!parsed.ok || !parsed.data) {
+          throw new Error(parsed.error || 'Could not load mirrored page bundle.');
         }
-        return data as MirrorPageBundleData;
+        return parsed.data;
       })
       .then((data) => {
         if (!cancelled) {
@@ -353,14 +353,13 @@ export const WebRendererView: React.FC<WebRendererViewProps> = ({
     setReaderLoading(true);
     try {
       const res = await fetch(`/api/render?url=${encodeURIComponent(targetUrl)}`);
-      const data = await res.json();
-      if (res.ok) {
-        const rendered = data as RenderedPage;
-        setPageData(rendered);
-        onOpenSunsetReader(rendered);
+      const parsed = await readJsonResponse<RenderedPage>(res, 'Could not open Sunset Reader for this page.');
+      if (parsed.ok && parsed.data) {
+        setPageData(parsed.data);
+        onOpenSunsetReader(parsed.data);
       } else {
         setViewMode('reader');
-        setReaderError(data.error || 'Could not open Sunset Reader for this page.');
+        setReaderError(parsed.error || 'Could not open Sunset Reader for this page.');
       }
     } catch {
       setViewMode('reader');
